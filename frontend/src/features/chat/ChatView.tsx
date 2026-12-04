@@ -1,4 +1,4 @@
-﻿import { useMemo, useRef, useState } from 'react';
+﻿import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useChatMessages, useRun, useRunEvents, formatClock, type ChatMessage, type RunEvent } from '../../api/run.ts';
@@ -197,7 +197,11 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
   const [chatUploads, setChatUploads] = useState<{ id: string; filename: string; status: 'uploading' | 'uploaded' | 'error'; uploadId: string }[]>([]);
   const chatFileInput = useRef<HTMLInputElement>(null);
   const [sending, setSending] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState<{ text: string; attachments: string[]; startedAt: number } | null>(null);
+  const [waitSeconds, setWaitSeconds] = useState(0);
   const inputRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const pendingHitl = (run as { pendingHitl?: PendingHitl | null }).pendingHitl ?? null;
   const approvals = ((run as { approvals?: RunApproval[] }).approvals) ?? [];
@@ -244,7 +248,7 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
   const uploadChatFiles = async (files: FileList): Promise<void> => {
     for (const file of Array.from(files).slice(0, 5)) {
       if (file.size > 25 * 1024 * 1024) {
-        setDraft(`${file.name} 超过 25MB`);
+        setNotice(`${file.name} 超过 25MB`);
         continue;
       }
       const localId = `chat_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
@@ -266,30 +270,92 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
         setChatUploads((list) => list.map((item) => (item.id === localId ? { ...item, status: 'uploaded', uploadId: data.upload.uploadId } : item)));
       } catch (error) {
         setChatUploads((list) => list.map((item) => (item.id === localId ? { ...item, status: 'error' } : item)));
-        setDraft(`${file.name} 上传失败：${error instanceof Error ? error.message : String(error)}`);
+        setNotice(`${file.name} 上传失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    inputRef.current?.focus();
   };
 
   const send = async (): Promise<void> => {
     const content = (inputRef.current?.innerText ?? '').replace(/\u00a0/g, ' ').trim();
-    if (!content || sending) return;
+    if (sending) { setNotice('伯乐正在回复，请稍候再发送'); return; }
+    const el = inputRef.current;
+    const ready = chatUploads.filter((item) => item.status === 'uploaded' && item.uploadId);
+    if (chatUploads.some((item) => item.status === 'uploading')) { setNotice('附件还在上传，请稍候'); return; }
+    if (!content && ready.length === 0) { setNotice('请输入内容或添加附件'); el?.focus(); return; }
+    if (!pendingHitl && ['running', 'pausing'].includes(String(run.status ?? ''))) {
+      setNotice('筛选仍在运行，请先暂停后再对话');
+      return;
+    }
     setSending(true);
+    setNotice('');
+    setPending({ text: content || '请查看附件。', attachments: ready.map((item) => item.filename), startedAt: Date.now() });
+    // 先清空输入框，失败时按需回填，避免看起来“点了没反应”。
+    if (el) el.innerText = '';
+    setDraft('');
     try {
-      await api(`/api/run/${encodeURIComponent(jobId)}/chat`, {
-        method: 'POST',
-        body: JSON.stringify({ content }),
-      });
-      setDraft('');
-      if (inputRef.current) inputRef.current.innerText = '';
-      await queryClient.invalidateQueries({ queryKey: ['chat', jobId] });
-      await queryClient.invalidateQueries({ queryKey: ['run', jobId] });
+      if (pendingHitl) {
+        await api(`/api/run/${encodeURIComponent(jobId)}/hitl`, {
+          method: 'POST',
+          body: JSON.stringify({ answer: content, actor: 'HR(web)' }),
+        });
+      } else {
+        await api(`/api/run/${encodeURIComponent(jobId)}/chat`, {
+          method: 'POST',
+          body: JSON.stringify({ message: content, uploadIds: ready.map((item) => item.uploadId) }),
+        });
+      }
+      setChatUploads([]);
+      await refreshRun();
+      setPending(null);
     } catch (error) {
-      setDraft(`发送失败：${error instanceof Error ? error.message : String(error)}`);
+      setPending(null);
+      if (el && !el.innerText.trim() && content) el.innerText = content;
+      setNotice(`发送失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setSending(false);
+      inputRef.current?.focus();
     }
   };
+
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const uploadsRef = useRef(chatUploads);
+  uploadsRef.current = chatUploads;
+
+  // 焦点不在输入框时（例如点过聊天区或发送按钮），回车也能发送。
+  useEffect(() => {
+    if (hidden) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Enter' || event.shiftKey || event.repeat) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('#reply-input')) return;
+      if (target?.closest('input, textarea, select, button, a, [contenteditable="true"]')) return;
+      if (document.querySelector('.modal:not(.hidden), dialog[open]')) return;
+      const text = (inputRef.current?.innerText ?? '').trim();
+      if (!text && uploadsRef.current.every((item) => item.status !== 'uploaded')) return;
+      event.preventDefault();
+      void sendRef.current();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [hidden]);
+
+  // 等待模型回复时显示计时，避免“没反应”的感觉。
+  useEffect(() => {
+    if (!pending) { setWaitSeconds(0); return; }
+    const timer = window.setInterval(() => {
+      setWaitSeconds(Math.floor((Date.now() - pending.startedAt) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [pending]);
+
+  // 新消息/等待气泡出现时保持滚动到底部。
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, events.length, report, pending]);
 
   const body = useMemo(() => {
     const parts: ReactElement[] = [];
@@ -397,10 +463,8 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
     }
     flushTools();
 
-    for (const message of messages) {
-      parts.push(<ChatMessageRow key={`chat-${message.created_ts}-${parts.length}`} message={message} jobId={jobId} />);
-    }
-
+    // 报告属于筛选结果，应该在历史消息之前；追问消息永远排在后面，避免每次追问后
+    // 候选人结论卡片又“顶”到最下面。
     if (report) {
       const counts = (snapshot as { resumeCounts?: Record<string, number> }).resumeCounts ?? {};
       const unfinished = ['queued', 'parsing', 'parsed', 'evaluating', 'evaluated', 'verifying']
@@ -415,12 +479,35 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
         />,
       );
     }
+
+    for (const message of messages) {
+      parts.push(<ChatMessageRow key={`chat-${message.created_ts}-${parts.length}`} message={message} jobId={jobId} />);
+    }
     return parts;
   }, [events, job, jobId, messages, report, run.status, snapshot]);
 
   return (
     <section id="chat-view" className={`chat-view${hidden ? ' hidden' : ''}`}>
-      <div id="chat-scroll" className="chat-scroll">{body}</div>
+      <div id="chat-scroll" className="chat-scroll" ref={scrollRef}>
+        {body}
+        {pending ? (
+          <>
+            <Message kind="user" name="HR" time={formatClock(pending.startedAt)}>
+              <div className="msg-text">{pending.text}</div>
+              {pending.attachments.length > 0 ? (
+                <div className="msg-attachments">
+                  {pending.attachments.map((name) => (
+                    <span className="chat-attachment" key={name}><span className="name">{name}</span></span>
+                  ))}
+                </div>
+              ) : null}
+            </Message>
+            <Message kind="assistant" name="伯乐" time="">
+              <div className="msg-text muted">正在思考{waitSeconds > 0 ? ` · 已等待 ${waitSeconds}s` : '…'}</div>
+            </Message>
+          </>
+        ) : null}
+      </div>
       <div id="stream-host" className="stream-host">
         {streamingPreview || streamingText ? (
           <div className="stream-card">
@@ -450,7 +537,7 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
       <HitlHost pending={pendingHitl} busy={sending} onAnswer={(answer) => { void answerHitl(answer); }} />
       <ApprovalHost approvals={approvals} executionMode={executionMode} busy={sending} onDecide={(id, decision) => { void decideApproval(id, decision); }} />
       <div className="composer-wrap dsh-composer">
-        <div className="dsh-composer-notice hidden" id="reply-hint" />
+        <div className={`dsh-composer-notice${notice ? '' : ' hidden'}`} id="reply-hint">{notice}</div>
         <div className="dsh-composer-card">
           <div id="chat-attachments" className="dsh-composer-attachments">
             {chatUploads.map((item) => (
@@ -471,7 +558,17 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
               <div
                 id="reply-input"
                 ref={inputRef}
-                onInput={(event) => setDraft(event.currentTarget.innerText)}
+                onInput={(event) => {
+                  setDraft(event.currentTarget.innerText);
+                  if (notice) setNotice('');
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.shiftKey) return;
+                  // 中文输入法组合态的回车用于选词，不能被当成发送。
+                  if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                  event.preventDefault();
+                  void send();
+                }}
                 className="dsh-composer-input"
                 contentEditable
                 role="textbox"
@@ -510,7 +607,15 @@ export function ChatView({ jobId, hidden }: { jobId: string; hidden: boolean }):
             </div>
             <div className="dsh-composer-trailing">
               <span className="dsh-composer-model" id="reply-model" />
-              <button className="dsh-composer-primary" id="reply-send" aria-label="发送" disabled={sending || (draft.trim().length === 0 && chatUploads.every((item) => item.status !== 'uploaded'))} onClick={() => { void send(); }}>
+              <button
+                className={`dsh-composer-primary${sending ? ' is-sending' : ''}`}
+                id="reply-send"
+                aria-label="发送"
+                title={sending ? '伯乐正在回复' : '发送'}
+                disabled={sending || (draft.trim().length === 0 && chatUploads.every((item) => item.status !== 'uploaded'))}
+                onMouseDown={(event) => { event.preventDefault(); }}
+                onClick={() => { void send(); }}
+              >
                 <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
                   <path d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z" fill="currentColor" />
                 </svg>
