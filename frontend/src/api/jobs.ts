@@ -5,6 +5,8 @@ export interface JobSummary {
   id: string;
   title?: string;
   requirements?: string;
+  /** 纯文本对话会话为 workspace-chat（没有简历、没有流水线）。 */
+  seed?: string | null;
   archived?: boolean;
   activeStatus?: string;
   verified?: number;

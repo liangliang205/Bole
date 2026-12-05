@@ -7,9 +7,9 @@ import { streamStore } from '../store/stream.ts';
  * 事件类型与旧实现的 connectStream 一致：status / snapshot / log / token / done。
  * 断线按 1s→2s→4s→10s 退避重连；收到 done 后清空流式文本并刷新数据。
  */
-export function useRunStream(jobId: string, queryClient: QueryClient): void {
+export function useRunStream(jobId: string, queryClient: QueryClient, enabled = true): void {
   useEffect(() => {
-    if (!jobId) return;
+    if (!jobId || !enabled) return;
     streamStore.reset();
     let source: EventSource | null = null;
     let retry = 0;
@@ -53,5 +53,5 @@ export function useRunStream(jobId: string, queryClient: QueryClient): void {
       source?.close();
       streamStore.setConnected(false);
     };
-  }, [jobId, queryClient]);
+  }, [jobId, queryClient, enabled]);
 }

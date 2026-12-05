@@ -3,6 +3,7 @@ import { IconX } from '../../components/icons.tsx';
 import { useEffect, useState } from 'react';
 import type { ReactElement } from 'react';
 import { api } from '../../api/client.ts';
+import { rememberMailProbe } from '../../api/mail.ts';
 import { useUiStore } from '../../store/ui.ts';
 
 interface MailAdapter {
@@ -22,8 +23,8 @@ interface MailStatus {
 
 /**
  * 招聘邮箱弹窗：结构与 index.html 的 #mailbox-modal 一致。
- * 已接：适配器列表、连接状态检查、邮箱选择。
- * 未接：授权轮询、适配器编辑器、收取范围偏好（这些依赖 CLI 交互或额外接口）。
+ * 已接：适配器列表、连接状态检查、邮箱选择（保存到本地）、收取范围偏好。
+ * 未接：授权轮询、适配器编辑器（这些依赖 CLI 交互或额外接口）。
  */
 export function MailboxModal(): ReactElement {
   const open = useUiStore((state) => state.mailboxOpen);
@@ -37,7 +38,13 @@ export function MailboxModal(): ReactElement {
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [open]);
   const close = useUiStore((state) => state.closeMailbox);
-  const [providerId, setProviderId] = useState('agently-mail');
+  const storedProviderId = useUiStore((state) => state.mailboxProviderId);
+  const setStoredProviderId = useUiStore((state) => state.setMailboxProviderId);
+  const mailSource = useUiStore((state) => state.mailSource);
+  const setMailSource = useUiStore((state) => state.setMailSource);
+  const mailboxRange = useUiStore((state) => state.mailboxRange);
+  const setMailboxRange = useUiStore((state) => state.setMailboxRange);
+  const [providerId, setProviderId] = useState(storedProviderId || 'agently-mail');
   const [statusText, setStatusText] = useState('尚未检查连接');
   const [statusTone, setStatusTone] = useState('');
   const [busy, setBusy] = useState(false);
@@ -114,6 +121,10 @@ export function MailboxModal(): ReactElement {
       }
     },
     onSuccess: (data) => {
+      // 手动检查过就以这次结果为准，首页点选邮箱时直接复用，不再拉一次 CLI
+      rememberMailProbe(providerId, data.ok
+        ? { state: 'ok', email: data.email ?? data.aliases?.[0]?.email }
+        : { state: 'error', error: data.error ?? '邮箱未授权' });
       if (data.ok) {
         const email = data.email ?? data.aliases?.[0]?.email ?? '';
         setStatusText(email ? `已连接：${email}` : '连接正常');
@@ -190,7 +201,12 @@ export function MailboxModal(): ReactElement {
             id="mail-provider"
             className="input"
             value={providerId}
-            onChange={(event) => { setProviderId(event.target.value); void check.mutateAsync(event.target.value).catch(() => undefined); }}
+            onChange={(event) => {
+              const next = event.target.value;
+              setProviderId(next);
+              setStoredProviderId(next);
+              void check.mutateAsync(next).catch(() => undefined);
+            }}
           >
             {(adapters.data ?? []).length === 0 ? <option value="">请选择邮箱连接</option> : null}
             {(adapters.data ?? []).map((adapter) => (
@@ -200,7 +216,7 @@ export function MailboxModal(): ReactElement {
             ))}
           </select>
         </label>
-        <p className="muted" id="mail-selection-note" role="status">选择后自动保存。接入邮箱和收取简历，请直接在主页与伯乐对话。</p>
+        <p className="muted" id="mail-selection-note" role="status">选择与收取范围会自动保存，用于下一次新建筛选。</p>
         <button id="mail-plugin-add" type="button" className="btn ghost hidden">添加邮箱插件</button>
         <details className="mailbox-adapter-editor">
           <summary>高级连接配置</summary>
@@ -211,13 +227,53 @@ export function MailboxModal(): ReactElement {
           <button id="mail-adapter-save" type="button" className="btn" disabled={busy} onClick={() => { void saveAdapter(); }}>保存适配器</button>
           <p id="mail-adapter-status" className="settings-status" role="status" />
         </details>
-        <div className="mailbox-preferences hidden">
+        <div className="mailbox-preferences">
           <h3>简历收取范围</h3>
-          <label className="mailbox-enabled"><input type="checkbox" id="new-mail-enabled" readOnly /> 新建筛选时从招聘邮箱收取简历</label>
+          <label className="mailbox-enabled">
+            <input
+              type="checkbox"
+              id="new-mail-enabled"
+              checked={mailSource === 'mail'}
+              onChange={(event) => setMailSource(event.target.checked ? 'mail' : 'none')}
+            />
+            新建筛选时从招聘邮箱收取简历
+          </label>
           <div className="form-grid">
-            <label className="span-2">邮件关键词<input id="new-mail-query" className="input" maxLength={300} placeholder="如：全栈（留空检索收件箱附件）" /><small className="muted">搜索邮件主题和正文，岗位匹配由伯乐评估。</small></label>
-            <label>起始日期<input id="new-mail-after" className="input" type="date" /></label>
-            <label>最多检查邮件<input id="new-mail-limit" className="input" type="number" min={1} max={200} defaultValue={50} /><small className="muted">每次 1–200 封，默认 50 封。</small></label>
+            <label className="span-2">
+              邮件关键词
+              <input
+                id="new-mail-query"
+                className="input"
+                maxLength={300}
+                value={mailboxRange.query}
+                onChange={(event) => setMailboxRange({ query: event.target.value })}
+                placeholder="如：全栈（留空检索收件箱附件）"
+              />
+              <small className="muted">搜索邮件主题和正文，岗位匹配由伯乐评估。</small>
+            </label>
+            <label>
+              起始日期
+              <input
+                id="new-mail-after"
+                className="input"
+                type="date"
+                value={mailboxRange.after}
+                onChange={(event) => setMailboxRange({ after: event.target.value })}
+              />
+            </label>
+            <label>
+              最多检查邮件
+              <input
+                id="new-mail-limit"
+                className="input"
+                type="number"
+                min={1}
+                max={200}
+                value={mailboxRange.maxMessages}
+                onChange={(event) => setMailboxRange({ maxMessages: Number(event.target.value) })}
+              />
+              <small className="muted">每次 1–200 封，默认 50 封。</small>
+            </label>
           </div>
           <p className="settings-status" id="mailbox-settings-status" role="status">收取范围用于下一次新建筛选，不改变已运行的任务。</p>
         </div>

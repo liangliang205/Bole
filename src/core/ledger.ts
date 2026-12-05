@@ -103,7 +103,7 @@ export class Ledger {
 
   // ---------------------------------------------------------------- jobs
 
-  createJob(input: { title: string; requirements: string; seed?: string }): JobRow {
+  createJob(input: { title: string; requirements: string; seed?: string; status?: string }): JobRow {
     const id = newId('job');
     const ts = nowIso();
     this.run(
@@ -112,7 +112,7 @@ export class Ledger {
       id,
       input.title,
       input.requirements,
-      'profiling',
+      input.status ?? 'profiling',
       input.seed ?? null,
       ts,
       ts,

@@ -20,8 +20,8 @@ export interface ReportData {
   run?: { status?: string };
 }
 
-/** 终稿报告；未生成时服务端返回空，调用方负责兜底。 */
-export function useReport(jobId: string): UseQueryResult<ReportData | null> {
+/** 终稿报告；未生成时服务端返回空，调用方负责兜底。纯文本对话会话没有报告，别去请求它。 */
+export function useReport(jobId: string, enabled = true): UseQueryResult<ReportData | null> {
   return useQuery({
     queryKey: ['report', jobId],
     queryFn: async () => {
@@ -32,7 +32,7 @@ export function useReport(jobId: string): UseQueryResult<ReportData | null> {
         return null;
       }
     },
-    enabled: Boolean(jobId),
+    enabled: Boolean(jobId) && enabled,
     staleTime: 10_000,
   });
 }

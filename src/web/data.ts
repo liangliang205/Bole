@@ -12,6 +12,8 @@ export interface JobListItem {
   createdTs: string;
   updatedTs: string;
   requirements: string;
+  /** 纯文本对话会话为 workspace-chat，没有简历和流水线。 */
+  seed: string | null;
   total: number;
   verified: number;
   quarantine: number;
@@ -154,6 +156,7 @@ export function listJobs(limit = 50): JobListItem[] {
         createdTs: job.created_ts,
         updatedTs: job.updated_ts,
         requirements: job.requirements,
+        seed: job.seed,
         total,
         verified: (counts.verified ?? 0) + (counts.reported ?? 0),
         quarantine: counts.quarantine ?? 0,

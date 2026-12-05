@@ -32,9 +32,15 @@ function JobRow({ job, active, onSelect, onMenu }: { job: JobSummary; active: bo
         <button className="job-more" type="button" data-job-menu={job.id} title="会话操作" onClick={(event) => { event.stopPropagation(); const rect = event.currentTarget.getBoundingClientRect(); onMenu(job, rect.right - 8, rect.bottom + 6); }}><IconMore size={15} /></button>
       </div>
       <div className="job-meta">
-        <span>{job.verified ?? 0} 通过</span>
-        <span>{job.quarantine ?? 0} 转人工</span>
-        {job.failed ? <span>{job.failed} 失败</span> : null}
+        {job.seed === 'workspace-chat' ? (
+          <span>对话</span>
+        ) : (
+          <>
+            <span>{job.verified ?? 0} 通过</span>
+            <span>{job.quarantine ?? 0} 转人工</span>
+            {job.failed ? <span>{job.failed} 失败</span> : null}
+          </>
+        )}
         {job.pinned ? <span className="job-flag">置顶</span> : null}
         {job.archived ? <span className="job-flag">归档</span> : null}
       </div>

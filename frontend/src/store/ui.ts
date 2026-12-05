@@ -1,11 +1,31 @@
 ﻿import { create } from 'zustand';
 import { applyTheme, currentTheme, type Theme } from '../theme.ts';
 
+/**
+ * 新筛选的简历来源。默认 none 就是「只用上传简历」，因此不再单列一个选项。
+ * none = 未启用邮箱（上传简历起筛选，必须有附件）
+ * mail = 从招聘邮箱收取
+ * ask = 对话提问：由「让伯乐处理招聘邮箱」进入，允许纯文本直接发送
+ */
+export type MailSource = 'none' | 'mail' | 'ask';
+/** 邮箱收取范围，与 mailboxQuerySchema 对齐（after 为本地日期 YYYY-MM-DD）。 */
+export interface MailboxRange {
+  query: string;
+  after: string;
+  maxMessages: number;
+}
+
 interface UiState {
   activeJobId: string;
   showArchived: boolean;
   search: string;
   theme: Theme;
+  mailSource: MailSource;
+  mailboxRange: MailboxRange;
+  mailboxProviderId: string;
+  setMailSource: (source: MailSource) => void;
+  setMailboxRange: (patch: Partial<MailboxRange>) => void;
+  setMailboxProviderId: (id: string) => void;
   drawerOpen: boolean;
   drawerTab: string;
   mailboxOpen: boolean;
@@ -20,7 +40,11 @@ interface UiState {
   helpOpen: boolean;
   settingsOpen: boolean;
   settingsTab: string;
-  setActiveJob: (jobId: string) => void;
+  setActiveJob: (jobId: string, options?: { drawer?: boolean }) => void;
+  /** 纯文本对话：首页建好会话后，把首条消息交给 ChatView 发送（只消费一次）。 */
+  pendingComposer: { jobId: string; text: string } | null;
+  setPendingComposer: (pending: { jobId: string; text: string } | null) => void;
+  takePendingComposer: (jobId: string) => string | null;
   /** 回到新建会话页：清空当前会话并收起任务面板。 */
   startNewSession: () => void;
   toggleArchived: () => void;
@@ -82,6 +106,46 @@ function writeDefaults(patch: { defaultTeamKey?: string; defaultPolicyVersionId?
   }
 }
 
+const MAIL_KEY = 'bole.newRunMail';
+const MAIL_DEFAULTS: { mailSource: MailSource; mailboxRange: MailboxRange; mailboxProviderId: string } = {
+  mailSource: 'none',
+  mailboxRange: { query: '', after: '', maxMessages: 50 },
+  mailboxProviderId: '',
+};
+
+function readMail(): typeof MAIL_DEFAULTS {
+  try {
+    const raw = localStorage.getItem(MAIL_KEY);
+    const parsed = raw ? JSON.parse(raw) as Partial<typeof MAIL_DEFAULTS> & { mailboxRange?: Partial<MailboxRange> } : {};
+    const range: Partial<MailboxRange> = parsed.mailboxRange ?? {};
+    return {
+      // 旧版本存过的 'upload' 已并入 none；ask 是一次性的提问意图，刷新后不保留
+      mailSource: parsed.mailSource === 'mail' ? 'mail' : 'none',
+      mailboxRange: {
+        query: typeof range.query === 'string' ? range.query : '',
+        after: typeof range.after === 'string' ? range.after : '',
+        maxMessages: Number.isInteger(range.maxMessages) ? Math.min(200, Math.max(1, Number(range.maxMessages))) : 50,
+      },
+      mailboxProviderId: typeof parsed.mailboxProviderId === 'string' ? parsed.mailboxProviderId : '',
+    };
+  } catch {
+    return { ...MAIL_DEFAULTS, mailboxRange: { ...MAIL_DEFAULTS.mailboxRange } };
+  }
+}
+
+function writeMail(patch: Partial<typeof MAIL_DEFAULTS>): void {
+  try {
+    const current = readMail();
+    localStorage.setItem(MAIL_KEY, JSON.stringify({
+      ...current,
+      ...patch,
+      mailboxRange: { ...current.mailboxRange, ...(patch.mailboxRange ?? {}) },
+    }));
+  } catch {
+    // 私密模式等场景忽略
+  }
+}
+
 export const useUiStore = create<UiState>((set, get) => ({
   activeJobId: hashJobId(),
   showArchived: false,
@@ -93,13 +157,22 @@ export const useUiStore = create<UiState>((set, get) => ({
   previewName: '',
   candidateFocus: '',
   ...readDefaults(),
+  ...readMail(),
   helpOpen: false,
   settingsOpen: false,
   settingsTab: 'models',
   drawerTab: 'candidates',
-  setActiveJob: (jobId) => {
+  setActiveJob: (jobId, options) => {
     writeHashJob(jobId);
-    set({ activeJobId: jobId, drawerOpen: true, drawerTab: 'candidates' });
+    set({ activeJobId: jobId, drawerOpen: options?.drawer ?? true, drawerTab: 'candidates' });
+  },
+  pendingComposer: null,
+  setPendingComposer: (pending) => set({ pendingComposer: pending }),
+  takePendingComposer: (jobId) => {
+    const pending = get().pendingComposer;
+    if (!pending || pending.jobId !== jobId) return null;
+    set({ pendingComposer: null });
+    return pending.text;
   },
   startNewSession: () => {
     writeHashJob('');
@@ -127,6 +200,21 @@ export const useUiStore = create<UiState>((set, get) => ({
   setDefaultPolicyVersionId: (id) => {
     set({ defaultPolicyVersionId: id });
     writeDefaults({ defaultPolicyVersionId: id });
+  },
+  setMailSource: (source) => {
+    set({ mailSource: source });
+    writeMail({ mailSource: source });
+  },
+  setMailboxRange: (patch) => {
+    const mailboxRange = { ...get().mailboxRange, ...patch };
+    if (!Number.isInteger(mailboxRange.maxMessages) || mailboxRange.maxMessages < 1) mailboxRange.maxMessages = 1;
+    if (mailboxRange.maxMessages > 200) mailboxRange.maxMessages = 200;
+    set({ mailboxRange });
+    writeMail({ mailboxRange });
+  },
+  setMailboxProviderId: (id) => {
+    set({ mailboxProviderId: id });
+    writeMail({ mailboxProviderId: id });
   },
   openPreview: (name) => set({ previewName: name }),
   closePreview: () => set({ previewName: '' }),

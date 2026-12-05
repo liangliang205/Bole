@@ -47,6 +47,7 @@ import { DeepSeekProvider } from '../llm/deepseek.ts';
 import { LlmRouter } from '../llm/router.ts';
 import { Ledger } from '../core/ledger.ts';
 import { chatWithJob, publicChatMessages } from '../chat/service.ts';
+import { WORKSPACE_CHAT_SEED } from '../chat/context.ts';
 import { McpPluginService } from '../mcp/plugin-service.ts';
 import type { McpPluginInput } from '../mcp/plugins.ts';
 
@@ -971,6 +972,45 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<Se
         const hitl = new WebHitlResponder();
         const run = launch({ boot, hitl, listeners, requirements, uploadFiles: files, mailbox, resumeOnly: false });
         json(res, 200, { ok: true, jobId: run.jobId, runId: run.runId, status: run.status });
+        return;
+      }
+
+      // 纯文本对话：只建会话，不跑筛选流水线。首条消息仍走 /api/run/:id/chat，
+      // 这样对话框、等待气泡、失败回填都由同一套逻辑负责。
+      if (method === 'POST' && pathname === '/api/chat') {
+        const body = await readJsonBody(req);
+        const message = String(body.message ?? '').trim();
+        if (message.length < 2) {
+          json(res, 400, { ok: false, error: '请至少输入 2 个字符' });
+          return;
+        }
+        if (message.length > 4000) {
+          json(res, 400, { ok: false, error: '单条消息不能超过 4000 个字符' });
+          return;
+        }
+        const chatProvider = await providers.getActive();
+        if (!chatProvider) {
+          json(res, 400, { ok: false, error: '尚未配置模型提供商：请先在「设置与模型」中添加。' });
+          return;
+        }
+        if (!chatProvider.apiKey) {
+          json(res, 400, { ok: false, error: `模型提供商「${chatProvider.name}」未绑定 API Key。` });
+          return;
+        }
+        const ledger = new Ledger(paths.dbPath);
+        try {
+          const job = ledger.createJob({
+            title: message.slice(0, 32),
+            requirements: message,
+            seed: WORKSPACE_CHAT_SEED,
+            status: 'chat',
+          });
+          json(res, 200, { ok: true, jobId: job.id, seed: WORKSPACE_CHAT_SEED });
+        } catch (error) {
+          json(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+        } finally {
+          ledger.close();
+        }
         return;
       }
 
